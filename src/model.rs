@@ -25,6 +25,9 @@ pub enum MyDbError {
     #[error("데이터 파싱 실패 (JSON): {0}")]
     Parse(#[from] serde_json::Error),
 
+    #[error("바이너리 직렬화/역직렬화 실패: {0}")]
+    Bincode(#[from] bincode::Error),
+
     #[error("키를 찾을 수 없음: {0}")]
     KeyNotFound(String),
 

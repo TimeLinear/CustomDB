@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write, Seek, SeekFrom};
-use std::path::Path;
+use std::io::{self, Read, Write, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
 use crate::model::{DataValue, LogEntry, MyDbError, Result};
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -15,6 +16,7 @@ pub struct MyDatabase {
     index: HashMap<String, (String, IndexEntry)>, // key -> (파일명, 인덱스 정보)
     data_dir: String,
     next_seq: u64, // 다음 세그먼트 번호
+    wal_file: File,
 }
 
 impl MyDatabase {
@@ -23,12 +25,36 @@ impl MyDatabase {
 
         let mut index = HashMap::new();
         let mut max_seq = 0;
-        let paths = fs::read_dir(dir_path)?;
+        let mut memtable = BTreeMap::new();
 
+        let wal_path = Path::new(dir_path).join("wal.log");
+        if wal_path.exists() {
+            let mut wal_read = File::open(&wal_path)?;
+            loop {
+                let mut len_buf = [0u8; 4];
+                if wal_read.read_exact(&mut len_buf).is_err() { break; }
+                let len = u32::from_le_bytes(len_buf) as usize;
+
+                let mut buf = vec![0u8; len];
+                if wal_read.read_exact(&mut buf).is_err() { break; }
+
+                if let Ok(entry) = bincode::deserialize::<LogEntry>(&buf) {
+                    memtable.insert(entry.key, entry.value);
+                }
+            }
+            println!("WAL 파일에서 {}개의 항목을 복원했습니다.", memtable.len());
+        }
+
+        let wal_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&wal_path)?;
+
+        let paths = fs::read_dir(dir_path)?;
         let mut entries: Vec<_> = paths
             .filter_map(|r| r.ok())
             .collect();
-
         // 파일명 순으로 정렬 (시퀀스 번호 순서 보장)
         entries.sort_by_key(|e| e.file_name());
 
@@ -38,11 +64,10 @@ impl MyDatabase {
                 continue;
             }
 
-            let idx_path = path;
-            let file_stem = idx_path.file_stem().unwrap().to_str().unwrap().to_string();
+            let file_stem = path.file_stem().unwrap().to_str().unwrap().to_string();
             let data_filename = format!("{}.db", file_stem);
 
-            if let Ok(file) = File::open(&idx_path) {
+            if let Ok(file) = File::open(&path) {
                 let temp_idx: HashMap<String, IndexEntry> = serde_json::from_reader(file).unwrap_or_default();
                 for (key, idx_entry) in temp_idx {
                     index.insert(key, (data_filename.clone(), idx_entry));
@@ -64,14 +89,25 @@ impl MyDatabase {
             index,
             data_dir: dir_path.to_string(),
             next_seq: max_seq + 1,
+            wal_file,
         })
     }
 
     // 저장 시: 파일 끝에 쓰고, 위치를 인덱스에 기록
     pub fn set(&mut self, key: String, value: DataValue) -> io::Result<()> {
-        self.memtable.insert(key.clone(), value.clone());
+        // WAL에 쓰기 (Write-Ahead)
+        let entry = LogEntry { key: key.clone(), value: value.clone() };
+        let serialized = bincode::serialize(&entry).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let len = serialized.len() as u32;
+        
+        // 데이터의 크기(4바이트) + 실제 바이너리 데이터를 기록
+        self.wal_file.write_all(&len.to_le_bytes())?;
+        self.wal_file.write_all(&serialized)?;
+        self.wal_file.flush()?; // 디스크 동기화
 
-        if self.memtable.len() >= 100 { // 예시로 100개 이상일 때 flush
+        self.memtable.insert(key, value);
+
+        if self.memtable.len() >= 100 { 
             self.flush_to_disk()?;
         }
         Ok(())
@@ -96,7 +132,7 @@ impl MyDatabase {
         let mut buffer = vec![0; idx_entry.len];
         file.read_exact(&mut buffer)?;
         
-        let entry: LogEntry = serde_json::from_slice(&buffer)?;
+        let entry: LogEntry = bincode::deserialize(&buffer)?;
 
         if entry.value == DataValue::Deleted {
             Err(MyDbError::KeyNotFound(key.to_string()))
@@ -110,12 +146,8 @@ impl MyDatabase {
     }
 
     pub fn compact(&mut self) -> io::Result<()> {
-        println!("컴팩션 시작");
-
-        if self.index.is_empty() {
-            println!("컴팩션할 디스크 데이터가 없습니다.");
-            return Ok(());
-        }
+        if self.index.is_empty() { return Ok(()); }
+        println!("컴팩션 시작 (백그라운드 또는 수동)");
 
         // 새로운 세그먼트 시퀀스 번호 할당
         let compact_seq = self.next_seq;
@@ -145,13 +177,13 @@ impl MyDatabase {
                 
                 let mut buffer = vec![0; idx_entry.len];
                 file.read_exact(&mut buffer)?;
-                let entry: LogEntry = serde_json::from_slice(&buffer)?;
+                let entry: LogEntry = bincode::deserialize(&buffer).unwrap();
 
                 // 유효한 데이터만 새 파일에 쓰기
                 if entry.value != DataValue::Deleted {
-                    let json_line = format!("{}\n", serde_json::to_string(&entry)?);
-                    let len = json_line.len();
-                    tmp_data_file.write_all(json_line.as_bytes())?;
+                    let serialized = bincode::serialize(&entry).unwrap();
+                    let len = serialized.len();
+                    tmp_data_file.write_all(&serialized)?;
                     
                     new_idx_map.insert(key, IndexEntry { offset: current_offset, len });
                     current_offset += len as u64;
@@ -242,6 +274,8 @@ impl MyDatabase {
     }
 
     fn flush_to_disk(&mut self) -> io::Result<()> {
+        if self.memtable.is_empty() { return Ok(()); }
+
         let seq = self.next_seq;
         self.next_seq += 1;
 
@@ -255,10 +289,10 @@ impl MyDatabase {
 
         for (key, value) in &self.memtable {
             let entry = LogEntry { key: key.clone(), value: value.clone() };
-            let json_line = format!("{}\n", serde_json::to_string(&entry)?);
-            let len = json_line.len();
+            let serialized = bincode::serialize(&entry).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let len = serialized.len();
 
-            data_file.write_all(json_line.as_bytes())?;
+            data_file.write_all(&serialized)?;
             idx_map.insert(key.clone(), IndexEntry { offset: current_offset, len });
             current_offset += len as u64;
         }
@@ -272,7 +306,10 @@ impl MyDatabase {
 
         println!("Successfully flushed {} entries to {}", self.memtable.len(), data_path.display());
 
+        self.wal_file.set_len(0)?;
+        self.wal_file.seek(SeekFrom::Start(0))?;
         self.memtable.clear();
+
         Ok(())
     }
 }

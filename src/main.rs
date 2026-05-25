@@ -1,8 +1,12 @@
 use std::io;
-use tokio::net::TcpListener;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
 use tokio::sync::Mutex;
+use tokio_util::codec::{Framed, LengthDelimitedCodec};
+use futures::stream::StreamExt;
+use futures::sink::SinkExt;
+use bytes::Bytes;
 
 mod model;
 mod engine;
@@ -32,31 +36,39 @@ fn parse_input(input: &str) -> DataValue {
 async fn main() -> io::Result<()> {
     let db = Arc::new(Mutex::new(MyDatabase::new("data_store").expect("DB 초기화 실패")));
     
+    let bg_db = Arc::clone(&db);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(300)); // 5분마다 컴팩션
+        loop {
+            interval.tick().await;
+            let mut l_db = bg_db.lock().await;
+            if let Err(e) = l_db.compact() {
+                eprintln!("백그라운드 컴팩션 에러: {}", e);
+            }
+        }
+    });
+
     let listener = TcpListener::bind("127.0.0.1:16379").await?;
-    println!("DB 서버가 127.0.0.1:16379 에서 가동 중입니다...");
+    println!("DB 서버가 127.0.0.1:16379 에서 가동 중입니다 (Length-Delimited 프로토콜 사용)...");
 
     loop {
-        let (mut socket, _) = listener.accept().await?;
+        let (socket, _) = listener.accept().await?;
         let c_db: Arc<Mutex<MyDatabase>> = Arc::clone(&db);
 
         tokio::spawn(async move {
-            let mut buf = [0; 1024];
+            let mut framed = Framed::new(socket, LengthDelimitedCodec::new());
 
-            loop {
-                // 클라이언트로부터 데이터 읽기
-                let n = match socket.read(&mut buf).await {
-                    Ok(n) if n == 0 => return, // 접속 종료
-                    Ok(n) => n,
-                    Err(_) => return,
+            while let Some(request_result) = framed.next().await {
+                let bytes = match request_result {
+                    Ok(b) => b,
+                    Err(_) => return, // 클라이언트 연결 문제
                 };
 
-                let request = String::from_utf8_lossy(&buf[..n]);
+                let request = String::from_utf8_lossy(&bytes);
                 let parts: Vec<&str> = request.trim().split_whitespace().collect();
-
                 if parts.is_empty() { continue; }
 
-                // DB 작업 수행
-                let mut l_db: tokio::sync::MutexGuard<MyDatabase> = c_db.lock().await; // 잠금 획득 or 대기
+                let mut l_db = c_db.lock().await; // 잠금 획득 or 대기
                 let response = match parts[0] {
                     "set" if parts.len() == 3 => {
                         l_db.set(parts[1].to_string(), parse_input(parts[2])).ok();
@@ -66,7 +78,7 @@ async fn main() -> io::Result<()> {
                         match l_db.get(parts[1]) {
                             Ok(v) => format!("\"{:?}\"\n", v),
                             Err(MyDbError::KeyNotFound(k)) => format!("(nil) - Key '{}' not found\n", k),
-                            Err(e) => format!("Internal Error: {}\n", e), // 치명적 에러도 서버는 죽지 않음
+                            Err(e) => format!("Internal Error: {}\n", e),
                         }
                     }
                     "del" if parts.len() == 2 => {
@@ -121,7 +133,9 @@ async fn main() -> io::Result<()> {
                     _ => "Error: Unknown Command\n".to_string(),
                 };
 
-                socket.write_all(response.as_bytes()).await.ok();
+                if framed.send(Bytes::from(response)).await.is_err() {
+                    break;
+                }
             }
         });
     }
